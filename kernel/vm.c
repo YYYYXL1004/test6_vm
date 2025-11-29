@@ -9,7 +9,7 @@
 #include "include/proc.h"
 #include "include/printf.h"
 #include "include/string.h"
-
+#include "include/spinlock.h"
 /*
  * the kernel's page table.
  */
@@ -20,6 +20,132 @@ extern char trampoline[]; // trampoline.S
 /*
  * create a direct-map page table for the kernel.
  */
+
+// 模拟全局交换区
+#define MAX_SWAP_SLOTS 128
+struct {
+  struct spinlock lock;
+  char storage[MAX_SWAP_SLOTS][PGSIZE]; // 模拟磁盘交换区
+  int used[MAX_SWAP_SLOTS];
+} swap_space;
+// 初始化交换区 (可以放在 kvminit 中调用，或者第一次使用时初始化)
+void
+swap_init(void)
+{
+  initlock(&swap_space.lock, "swap_space");
+  for(int i=0; i<MAX_SWAP_SLOTS; i++)
+    swap_space.used[i] = 0;
+}
+
+// 分配交换槽
+int
+alloc_swap_slot()
+{
+  acquire(&swap_space.lock);
+  for(int i=0; i<MAX_SWAP_SLOTS; i++){
+    if(!swap_space.used[i]){
+      swap_space.used[i] = 1;
+      release(&swap_space.lock);
+      return i;
+    }
+  }
+  release(&swap_space.lock);
+  panic("out of swap space");
+  return -1;
+}
+// 释放交换槽
+void
+free_swap_slot(int idx)
+{
+  acquire(&swap_space.lock);
+  if(idx >= 0 && idx < MAX_SWAP_SLOTS)
+    swap_space.used[idx] = 0;
+  release(&swap_space.lock);
+}
+
+// 将FIFO队列中的头节点（最早进入内存的页面）换出
+void
+fifo_swap_out(struct proc *p)
+{
+  if(p->fifo_head == 0) return;
+
+  // 1. 取出FIFO队头节点
+  struct fifo_node *victim = p->fifo_head;
+  p->fifo_head = victim->next;
+  if(p->fifo_head == 0) p->fifo_tail = 0;
+
+  uint64 va = victim->va;
+  
+  // 2. 找到对应的VMA和mm_page信息
+  struct VMA *vma;
+  struct mm_page *pg = 0;
+  for(vma = p->head.vm_next; vma != &p->head; vma = vma->vm_next) {
+    if(va >= vma->vm_start && va < vma->vm_end) {
+      for(pg = vma->page_list; pg != 0; pg = pg->next) {
+        if(pg->va == va) break;
+      }
+      break;
+    }
+  }
+
+  if(pg == 0 || pg->state != PG_IN_MEM) {
+    // 页面可能已经被释放或处于异常状态，直接跳过
+    kfree((void*)victim);
+    return;
+  }
+
+  // 3. 执行换出操作
+  uint64 pa = walkaddr(p->pagetable, va);
+  if(pa == 0) panic("swap_out: no pa");
+
+  int slot = alloc_swap_slot();
+  memmove(swap_space.storage[slot], (void*)pa, PGSIZE); // 拷贝数据到交换区
+
+  vmunmap(p->pagetable, va, 1, 1); // 解除映射并释放物理内存
+
+  // 4. 更新元数据
+  pg->state = PG_IN_SWAP;
+  pg->swap_slot_idx = slot;
+  p->mmap_page_count--;
+  p->page_swap_count++; // 记录换出次数
+
+  kfree((void*)victim);
+}
+
+// 将页面加入FIFO队列
+void
+fifo_add(struct proc *p, uint64 va)
+{
+  struct fifo_node *node = (struct fifo_node*)kalloc(); // 这里简单使用kalloc分配节点
+  if(node == 0) panic("fifo_add: out of memory");
+  node->va = va;
+  node->next = 0;
+
+  if(p->fifo_tail) {
+    p->fifo_tail->next = node;
+    p->fifo_tail = node;
+  } else {
+    p->fifo_head = p->fifo_tail = node;
+  }
+}
+// 查找或创建VMA中的页面信息结构
+struct mm_page*
+get_mm_page(struct VMA *vma, uint64 va)
+{
+  struct mm_page *pg;
+  for(pg = vma->page_list; pg != 0; pg = pg->next) {
+    if(pg->va == va) return pg;
+  }
+  
+  // 不存在则创建
+  pg = (struct mm_page*)kalloc();
+  memset(pg, 0, sizeof(struct mm_page)); // 注意：kalloc分配的是4KB，这里有些浪费，但为了简单
+  pg->va = va;
+  pg->state = PG_UNUSED;
+  pg->next = vma->page_list;
+  vma->page_list = pg;
+  return pg;
+}
 void
 kvminit()
 {

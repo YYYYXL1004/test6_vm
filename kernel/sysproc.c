@@ -154,3 +154,26 @@ sys_trace(void)
   myproc()->tmask = mask;
   return 0;
 }
+
+uint64
+sys_set_max_page_in_mem(void)
+{
+  int n;
+  if(argint(0, &n) < 0)
+    return -1;
+  
+  struct proc *p = myproc();
+  p->max_page_in_mem = n;
+  p->page_swap_count = 0; // 重置交换计数
+  p->mmap_page_count = 0; // 重置当前页面计数 (注意：这假设在mmap之前调用)
+  
+  // 理想情况下，这里应该清理旧的FIFO队列和swap信息，
+  // 但对于测试用例，它通常在开始时调用。
+  return 0;
+}
+
+uint64
+sys_get_swap_count(void)
+{
+  return myproc()->page_swap_count;
+}

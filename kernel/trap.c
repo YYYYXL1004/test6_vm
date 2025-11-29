@@ -15,7 +15,11 @@
 #include "include/disk.h"
 #include "include/string.h"
 #include "include/vm.h"
-
+extern struct mm_page* get_mm_page(struct VMA *vma, uint64 va);
+extern void fifo_swap_out(struct proc *p);
+extern void fifo_add(struct proc *p, uint64 va);
+extern void free_swap_slot(int idx);
+extern struct { char storage[128][4096]; } swap_space;
 extern char trampoline[], uservec[], userret[];
 
 // in kernelvec.S, calls kerneltrap().
@@ -95,30 +99,52 @@ usertrap(void)
       p->killed = 1; 
       exit(-1);
     }
+
+    // [修改开始] FIFO 页面替换逻辑
+    struct mm_page *pg = get_mm_page(vma, va); // 获取或创建页面追踪信息
+
+    // 检查是否需要触发页面置换 (当前页面不在内存 且 内存已满)
+    if(pg->state != PG_IN_MEM && p->max_page_in_mem > 0 && p->mmap_page_count >= p->max_page_in_mem) {
+        fifo_swap_out(p);
+    }
+
     char *mem;
-    if((mem = kalloc()) == 0)
-    {
+    // 分配物理内存
+    if((mem = kalloc()) == 0) {
       p->killed = 1;
       exit(-1);
     }
     memset(mem, 0, PGSIZE);
-    uint64 pa = (uint64)mem;
 
+    // 如果页面在交换区中，则换入
+    if(pg->state == PG_IN_SWAP) {
+        memmove(mem, swap_space.storage[pg->swap_slot_idx], PGSIZE);
+        free_swap_slot(pg->swap_slot_idx);
+    }
+
+    // 建立映射
+    uint64 pa = (uint64)mem;
     int perm = PTE_U;
     if (vma->prot & PROT_READ) perm |= PTE_R;
     if(vma->prot & PROT_WRITE) perm |= PTE_W;
     if(vma->prot & PROT_EXEC) perm |= PTE_X;
-    if(mappages(p->pagetable, va, PGSIZE, pa, perm) != 0)
-    {
+    
+    if(mappages(p->pagetable, va, PGSIZE, pa, perm) != 0) {
       kfree(mem); 
       exit(-1);
     }
-    if(mappages(p->kpagetable, va, PGSIZE, pa, perm & ~PTE_U) != 0)
-    {
-      vmunmap(p->pagetable, va, 1, 0);
-      kfree(mem); 
-      exit(-1);
-    }
+    // 内核页表映射 (可选，视内核设计而定，通常mmap区域也需要内核访问)
+    // 注意：如果您的内核页表不映射用户空间，这一步可以省略或调整
+    // if(mappages(p->kpagetable, va, PGSIZE, pa, perm & ~PTE_U) != 0) { ... }
+
+    // 更新状态
+    pg->state = PG_IN_MEM;
+    pg->swap_slot_idx = -1;
+    
+    // 加入FIFO队列并增加计数
+    fifo_add(p, va);
+    p->mmap_page_count++;
+    // [修改结束]
   } else {
     printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
