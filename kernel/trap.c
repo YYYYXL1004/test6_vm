@@ -19,7 +19,7 @@ extern struct mm_page* get_mm_page(struct VMA *vma, uint64 va);
 extern void fifo_swap_out(struct proc *p);
 extern void fifo_add(struct proc *p, uint64 va);
 extern void free_swap_slot(int idx);
-extern struct { char storage[128][4096]; } swap_space;
+extern void swap_in_page(int slot_idx, char *dst); // [New]
 extern char trampoline[], uservec[], userret[];
 
 // in kernelvec.S, calls kerneltrap().
@@ -118,7 +118,7 @@ usertrap(void)
 
     // 如果页面在交换区中，则换入
     if(pg->state == PG_IN_SWAP) {
-        memmove(mem, swap_space.storage[pg->swap_slot_idx], PGSIZE);
+        swap_in_page(pg->swap_slot_idx, mem); // 使用函数调用，避免结构体偏移问题
         free_swap_slot(pg->swap_slot_idx);
     }
 
@@ -134,8 +134,13 @@ usertrap(void)
       exit(-1);
     }
     // 内核页表映射 (可选，视内核设计而定，通常mmap区域也需要内核访问)
-    // 注意：如果您的内核页表不映射用户空间，这一步可以省略或调整
-    // if(mappages(p->kpagetable, va, PGSIZE, pa, perm & ~PTE_U) != 0) { ... }
+    // 注意：如果您的内核页表不映射用户空间，这一步可以省略
+    // if(mappages(p->kpagetable, va, PGSIZE, pa, perm & ~PTE_U) != 0)
+    // {
+    //   vmunmap(p->pagetable, va, 1, 0);
+    //   kfree(mem); 
+    //   exit(-1);
+    // }
 
     // 更新状态
     pg->state = PG_IN_MEM;

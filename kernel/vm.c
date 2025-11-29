@@ -23,11 +23,12 @@ extern char trampoline[]; // trampoline.S
 
 // 模拟全局交换区
 #define MAX_SWAP_SLOTS 128
-struct {
+struct swap_pool {
   struct spinlock lock;
   char storage[MAX_SWAP_SLOTS][PGSIZE]; // 模拟磁盘交换区
   int used[MAX_SWAP_SLOTS];
-} swap_space;
+};
+static struct swap_pool swap_space;
 // 初始化交换区 (可以放在 kvminit 中调用，或者第一次使用时初始化)
 void
 swap_init(void)
@@ -62,7 +63,18 @@ free_swap_slot(int idx)
     swap_space.used[idx] = 0;
   release(&swap_space.lock);
 }
-
+// [New] 专门用于将交换区数据拷贝回内存的函数
+// 解决了 trap.c 中结构体定义不匹配的问题
+void
+swap_in_page(int slot_idx, char *dst)
+{
+  acquire(&swap_space.lock);
+  if (slot_idx < 0 || slot_idx >= MAX_SWAP_SLOTS || !swap_space.used[slot_idx]) {
+      panic("swap_in_page: invalid or unused slot");
+  }
+  memmove(dst, swap_space.storage[slot_idx], PGSIZE);
+  release(&swap_space.lock);
+}
 // 将FIFO队列中的头节点（最早进入内存的页面）换出
 void
 fifo_swap_out(struct proc *p)
@@ -99,7 +111,11 @@ fifo_swap_out(struct proc *p)
   if(pa == 0) panic("swap_out: no pa");
 
   int slot = alloc_swap_slot();
-  memmove(swap_space.storage[slot], (void*)pa, PGSIZE); // 拷贝数据到交换区
+  // 拷贝数据到交换区
+  // 注意：内核可以直接访问物理地址对应的虚拟地址(在k210/qemu的内存布局下)
+  acquire(&swap_space.lock);
+  memmove(swap_space.storage[slot], (void*)pa, PGSIZE);
+  release(&swap_space.lock);
 
   vmunmap(p->pagetable, va, 1, 1); // 解除映射并释放物理内存
 
@@ -823,6 +839,7 @@ uint64 sys_mmap()
   return addr;
 }
 
+  // [修改] sys_munmap 增加资源清理逻辑
 uint64 sys_munmap()
 {
   uint64 addr;
@@ -831,18 +848,44 @@ uint64 sys_munmap()
 
   struct proc *p = myproc();
   struct VMA *vma;
+  // 查找 VMA
   for(vma = p->head.vm_next; vma != &p->head; vma = vma->vm_next)
-    if(addr >= vma->vm_start && addr <= vma->vm_end) break;
+    if(addr >= vma->vm_start && addr < vma->vm_end) break;
+  
+  if(vma == &p->head) return -1;
 
-  pte_t *pte;
+  // [新增] 遍历并清理 mm_page 和 Swap Slot
   for(uint64 va = addr; va < addr + len; va += PGSIZE)
   {
+    struct mm_page **ppg = &vma->page_list;
+    while(*ppg){
+      struct mm_page *pg = *ppg;
+      if(pg->va == va){
+        // 如果页面在交换区，释放 Slot
+        if(pg->state == PG_IN_SWAP){
+          free_swap_slot(pg->swap_slot_idx);
+          p->page_swap_count--;
+        }
+        // 更新统计 (可选)
+        if(pg->state == PG_IN_MEM){
+           p->mmap_page_count--;
+        }
+        
+        // 从链表中移除并释放节点
+        *ppg = pg->next;
+        kfree((void*)pg);
+        break; 
+      }
+      ppg = &(*ppg)->next;
+    }
+
+    // 原有的物理页释放逻辑
+    pte_t *pte;
     if((pte = walk(p->pagetable, va, 0)) == 0)
-      panic("munmap: walk");
+      continue;
     if((*pte & PTE_V) == 0)
       continue;
-    if(PTE_FLAGS(*pte) == PTE_V)
-      panic("munmap: not a leaf");
+    // ...
     uint64 pa = PTE2PA(*pte);
     kfree((void*)pa);
     *pte = 0;
